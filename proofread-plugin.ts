@@ -99,6 +99,24 @@ function offsetToPos(segs: Seg[], offset: number): number | null {
   return null;
 }
 
+type Range = { from: number; to: number };
+
+/**
+ * Where the suggestion is now. Positions move with every edit, so they are read
+ * from the live decoration instead of being remembered. Null once the underline
+ * is gone or its text differs, in which case there is nothing safe to replace.
+ */
+function liveRange(state: EditorState, edit: Edit): Range | null {
+  const [deco] =
+    proofreadPluginKey.getState(state)?.find(undefined, undefined, (s) => s.aiEdit === edit) ?? [];
+  // "\n" between blocks, as `selectionToText` serialised the original text.
+  if (!deco || state.doc.textBetween(deco.from, deco.to, "\n") !== edit.wrong) {
+    return null;
+  }
+
+  return { from: deco.from, to: deco.to };
+}
+
 interface DiffPart { value: string; added?: boolean; removed?: boolean }
 
 /** Split into words / whitespace / punctuation runs (tokens). */
@@ -264,8 +282,18 @@ const CHIP_GAP_PX = 6;
  *
  * The reason ("Clearer phrasing", ...) is a tooltip, not body copy.
  */
-function openPopover(view: EditorView, edit: Edit, from: number, to: number, onIgnore: () => void) {
+function openPopover(
+  view: EditorView,
+  edit: Edit,
+  locate: () => Range | null,
+  onIgnore: () => void,
+) {
   closePopover();
+  const opened = locate();
+  if (!opened) {
+    return;
+  }
+
   const pop = document.createElement("div");
   pop.className = "ai-proofread-popover";
 
@@ -275,14 +303,16 @@ function openPopover(view: EditorView, edit: Edit, from: number, to: number, onI
   apply.textContent = edit.fix || "Remove";
   apply.title = edit.why;
   apply.addEventListener("click", () => {
+    const range = locate();
+    closePopover();
+    if (!range) {
+      return;
+    }
+
     try {
-      const size = view.state.doc.content.size;
-      const f = Math.max(0, Math.min(from, size));
-      const t = Math.max(f, Math.min(to, size));
-      view.dispatch(view.state.tr.insertText(edit.fix, f, t));
+      view.dispatch(view.state.tr.insertText(edit.fix, range.from, range.to));
       statsSender?.track("accepted", edit.lang);
     } catch { /* ignore */ }
-    closePopover();
     view.focus();
   });
 
@@ -302,7 +332,7 @@ function openPopover(view: EditorView, edit: Edit, from: number, to: number, onI
   document.body.appendChild(pop);
 
   // Sit above the text; flip below when there is no room at the top.
-  const coords = view.coordsAtPos(from);
+  const coords = view.coordsAtPos(opened.from);
   const rect = pop.getBoundingClientRect();
   const above = coords.top - rect.height - CHIP_GAP_PX;
   pop.style.top = `${above >= 0 ? above : coords.bottom + CHIP_GAP_PX}px`;
@@ -646,14 +676,17 @@ export function proofreadPlugin(opts: ProofreadPluginOptions): Plugin {
           if (!hit) return false;
           const spec = hit.spec as { aiEdit?: Edit };
           if (!spec.aiEdit) return false;
-          // Use the decoration's LIVE (mapped) bounds, not the positions frozen
-          // in the spec at creation time — otherwise doc edits between check and
-          // apply leave the range stale, so the fix is inserted without deleting
-          // the wrong span (they overlap).
+          const edit = spec.aiEdit;
           const onIgnore = () => {
-            view.dispatch(view.state.tr.setMeta(proofreadPluginKey, set.remove([hit])));
+            // The set at click time may be stale by now; drop from the live one.
+            const live = proofreadPluginKey.getState(view.state);
+            if (!live) return;
+            const dismissed = live.find(undefined, undefined, (s) => s.aiEdit === edit);
+            view.dispatch(view.state.tr.setMeta(proofreadPluginKey, live.remove(dismissed)));
           };
-          openPopover(view, spec.aiEdit, hit.from, hit.to, onIgnore);
+          // Read the range when Apply is pressed: the document may change while
+          // the chip is open.
+          openPopover(view, edit, () => liveRange(view.state, edit), onIgnore);
           return true;
         } catch {
           return false;
