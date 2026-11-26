@@ -23,7 +23,7 @@ afterEach(() => {
   restoreDom();
 });
 
-const paragraph = (text: string) => schema.node("paragraph", null, [schema.text(text)]);
+const paragraph = (text: string) => schema.node("paragraph", null, text ? [schema.text(text)] : []);
 
 /** A view over one paragraph per text, with the plugin running. */
 function mount(...texts: string[]) {
@@ -64,6 +64,8 @@ const underlined = (view: View) =>
     .getState(view.state)!
     .find()
     .map((d) => view.state.doc.textBetween(d.from, d.to));
+
+const underlinedAt = (view: View) => proofreadPluginKey.getState(view.state)!.find()[0].from;
 
 // The interface message shown when the checked passage can no longer be found.
 const CHANGED_MESSAGE = "The text changed while checking. Run it again.";
@@ -116,14 +118,34 @@ describe("a slow check", () => {
     expect(document.body.textContent).toContain(CHANGED_MESSAGE);
   });
 
-  test("picks the passage nearest the selection", async () => {
+  test("keeps to the selected copy when text is typed above", async () => {
     const twice = ["aa bad cc dd f4", "aa bad cc dd f4"];
     const { view, answer } = checking(twice, 1, "aa good cc dd f4");
-    typeAt(view, "zz ", 1);
+    typeAt(view, "zz ".repeat(10), 1);
     await answer();
     expect(underlined(view)).toEqual(["bad"]);
-    const [deco] = proofreadPluginKey.getState(view.state)!.find();
-    expect(deco.from).toBeGreaterThan(view.state.doc.firstChild!.nodeSize);
+    expect(underlinedAt(view)).toBeGreaterThan(view.state.doc.firstChild!.nodeSize);
+  });
+
+  test("keeps to the selected copy after a whole-document replace", async () => {
+    const twice = ["aa bad cc dd f5", "aa bad cc dd f5"];
+    const { view, answer } = checking(twice, 1, "aa good cc dd f5");
+    const { doc, tr } = view.state;
+    const longer = paragraph("zz ".repeat(10));
+    view.dispatch(tr.replaceWith(0, doc.content.size, [longer, ...doc.content.content]));
+    await answer();
+    expect(underlined(view)).toEqual(["bad"]);
+    const above = longer.nodeSize + doc.firstChild!.nodeSize;
+    expect(underlinedAt(view)).toBeGreaterThan(above);
+  });
+
+  test("never moves to another copy when the selected one changed", async () => {
+    const twice = ["aa bad cc dd f6", "aa bad cc dd f6"];
+    const { view, answer } = checking(twice, 1, "aa good cc dd f6");
+    typeAt(view, "x", view.state.doc.firstChild!.nodeSize + 5);
+    await answer();
+    expect(underlined(view)).toEqual([]);
+    expect(document.body.textContent).toContain(CHANGED_MESSAGE);
   });
 });
 
@@ -134,6 +156,17 @@ describe("accepting a suggestion", () => {
     typeAt(editor.view, "zz ", 1);
     press(".ai-proofread-main");
     expect(editor.view.state.doc.textContent).toBe("zz aa good cc dd e1");
+  });
+
+  test("applies a suggestion spanning an empty paragraph", async () => {
+    // The model reads the empty paragraph as a single line break.
+    globalThis.fetch = (async () => Response.json({ improved: "aa fine dd g1" })) as unknown as typeof fetch;
+    const editor = mount("aa bad", "", "cc dd g1");
+    select(editor.view, 1, editor.view.state.doc.content.size - 1);
+    await runProofreadCheck(editor.view as any, { docId: "d" });
+    click(editor, 5);
+    press(".ai-proofread-main");
+    expect(editor.view.state.doc.textContent).toBe("aa fine dd g1");
   });
 
   test("leaves text alone when it changed", async () => {

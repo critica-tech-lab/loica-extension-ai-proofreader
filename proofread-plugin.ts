@@ -56,6 +56,8 @@ interface Edit {
   type: string;
   /** "en" / "es" of the checked passage, or null; labels the outcome counters. */
   lang: string | null;
+  /** Document text under the underline when it was drawn. */
+  covered: string;
 }
 
 // AI suggestions are ALWAYS the Loica purple, drawn as a solid line over a
@@ -100,31 +102,76 @@ function offsetToPos(segs: Seg[], offset: number): number | null {
   return null;
 }
 
+/** The checked text and which of its copies was selected: `index` of `count`. */
+interface Passage { text: string; index: number; count: number }
+
+/** Offsets in a serialised document where `text` starts, one per copy. */
+function copiesOf(full: { text: string; segs: Seg[] }, text: string): number[] {
+  const starts: number[] = [];
+  for (let at = full.text.indexOf(text); at >= 0; at = full.text.indexOf(text, at + 1)) {
+    if (offsetToPos(full.segs, at) !== null) {
+      starts.push(at);
+    }
+  }
+
+  return starts;
+}
+
+/** Describe the passage selected at `from`, so it can be found again later. */
+function passageAt(doc: PMNode, text: string, from: number): Passage {
+  const full = selectionToText(doc, 0, doc.content.size);
+  const copies = copiesOf(full, text);
+  const index = copies.findIndex((at) => offsetToPos(full.segs, at)! >= from);
+
+  return { text, index, count: copies.length };
+}
+
+/**
+ * Segments of the "being checked" highlight, while it still covers the checked
+ * text. It follows local edits, but not a whole-document replace.
+ */
+function pendingSegs(state: EditorState, text: string): Seg[] | null {
+  // One piece per block the highlight spans.
+  const pieces =
+    proofreadPluginKey.getState(state)?.find(undefined, undefined, (s) => s.aiPending) ?? [];
+  if (pieces.length === 0) {
+    return null;
+  }
+
+  const from = Math.min(...pieces.map((d) => d.from));
+  const to = Math.max(...pieces.map((d) => d.to));
+  const live = selectionToText(state.doc, from, to);
+
+  return live.text === text ? live.segs : null;
+}
+
 /**
  * Find the checked passage in the document as it is now and return its segments,
- * or null when it no longer exists. Typing above it only moves it; when the same
- * text appears twice, the copy nearest `hint` (where it was selected) wins.
+ * or null when it cannot be told apart for certain. The highlight answers first.
+ * Without it, the same copy is picked by order, which only holds while the number
+ * of copies is unchanged: "[A] [A]" with the second edited leaves nothing to pick.
  */
-function locatePassage(doc: PMNode, text: string, hint: number): Seg[] | null {
-  const full = selectionToText(doc, 0, doc.content.size);
-  let best: { start: number; distance: number } | null = null;
-  for (let at = full.text.indexOf(text); at >= 0; at = full.text.indexOf(text, at + 1)) {
-    const pos = offsetToPos(full.segs, at);
-    if (pos === null) continue;
-    const distance = Math.abs(pos - hint);
-    if (!best || distance < best.distance) best = { start: at, distance };
+function locatePassage(state: EditorState, passage: Passage): Seg[] | null {
+  const highlighted = pendingSegs(state, passage.text);
+  if (highlighted) {
+    return highlighted;
   }
-  if (!best) {
+
+  const full = selectionToText(state.doc, 0, state.doc.content.size);
+  const copies = copiesOf(full, passage.text);
+  if (passage.index < 0 || copies.length !== passage.count) {
     return null;
   }
 
   // Crop the document's segments to the passage, with offsets relative to it.
-  const { start } = best;
-  const end = start + text.length;
+  const start = copies[passage.index];
+  const end = start + passage.text.length;
   return full.segs.flatMap((s) => {
     const from = Math.max(s.textStart, start);
     const to = Math.min(s.textStart + s.len, end);
-    if (to <= from) return [];
+    if (to <= from) {
+      return [];
+    }
     return [{ textStart: from - start, pmFrom: s.pmFrom + (from - s.textStart), len: to - from }];
   });
 }
@@ -139,8 +186,9 @@ type Range = { from: number; to: number };
 function liveRange(state: EditorState, edit: Edit): Range | null {
   const [deco] =
     proofreadPluginKey.getState(state)?.find(undefined, undefined, (s) => s.aiEdit === edit) ?? [];
-  // "\n" between blocks, as `selectionToText` serialised the original text.
-  if (!deco || state.doc.textBetween(deco.from, deco.to, "\n") !== edit.wrong) {
+  // Not compared with `wrong`: the model reads an empty paragraph as one line
+  // break, while the document text under the underline has two.
+  if (!deco || state.doc.textBetween(deco.from, deco.to, "\n") !== edit.covered) {
     return null;
   }
 
@@ -263,7 +311,16 @@ function changesToDecorations(doc: PMNode, segs: Seg[], changes: Change[], lang:
           from,
           to,
           { class: "ai-proofread-issue" },
-          { aiEdit: { wrong: c.wrong, fix: c.fix, why: c.why, type: c.type, lang } },
+          {
+            aiEdit: {
+              wrong: c.wrong,
+              fix: c.fix,
+              why: c.why,
+              type: c.type,
+              lang,
+              covered: doc.textBetween(from, to, "\n"),
+            },
+          },
         ),
       );
     } catch {
@@ -461,7 +518,8 @@ function injectStyles() {
 /** Pulsing highlight over the passage being checked (multi-line aware). */
 function pendingDecos(doc: PMNode, from: number, to: number): DecorationSet {
   try {
-    return DecorationSet.create(doc, [Decoration.inline(from, to, { class: "ai-proofread-pending" })]);
+    const highlight = Decoration.inline(from, to, { class: "ai-proofread-pending" }, { aiPending: true });
+    return DecorationSet.create(doc, [highlight]);
   } catch {
     return DecorationSet.empty;
   }
@@ -590,6 +648,7 @@ export async function runProofreadCheck(view: EditorView, opts: ProofreadPluginO
   if (!sel) return;
   busyViews.add(view);
   injectStyles();
+  const passage = passageAt(view.state.doc, sel.text, sel.from);
 
   // Collapse the selection and mark the passage as "pending": a pulsing
   // highlight over the exact text + a spinner chip, both alive for the whole
@@ -614,7 +673,7 @@ export async function runProofreadCheck(view: EditorView, opts: ProofreadPluginO
     const improved = await getImproved(opts, sel.text);
     publishStatus({ id: STATUS_ID, text: null }); // a good run clears an earlier error
     // The document may have changed while the model worked.
-    const segs = locatePassage(view.state.doc, sel.text, sel.from);
+    const segs = locatePassage(view.state, passage);
     if (!segs) {
       view.dispatch(view.state.tr.setMeta(proofreadPluginKey, DecorationSet.empty));
       flash(view, CHANGED_MESSAGE);
@@ -717,7 +776,9 @@ export function proofreadPlugin(opts: ProofreadPluginOptions): Plugin {
           const onIgnore = () => {
             // The set at click time may be stale by now; drop from the live one.
             const live = proofreadPluginKey.getState(view.state);
-            if (!live) return;
+            if (!live) {
+              return;
+            }
             const dismissed = live.find(undefined, undefined, (s) => s.aiEdit === edit);
             view.dispatch(view.state.tr.setMeta(proofreadPluginKey, live.remove(dismissed)));
           };
