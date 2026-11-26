@@ -65,6 +65,68 @@ const underlined = (view: View) =>
     .find()
     .map((d) => view.state.doc.textBetween(d.from, d.to));
 
+// The interface message shown when the checked passage can no longer be found.
+const CHANGED_MESSAGE = "The text changed while checking. Run it again.";
+
+/**
+ * Start a check of paragraph `index` and hold the model's answer, so the test can
+ * edit the document first. `answer` releases it and waits for the underlines.
+ */
+function checking(texts: string[], index: number, improved: string) {
+  let release!: (response: Response) => void;
+  globalThis.fetch = (() =>
+    new Promise<Response>((resolve) => {
+      release = resolve;
+    })) as unknown as typeof fetch;
+
+  const { view } = mount(...texts);
+  const before = texts.slice(0, index).reduce((size, text) => size + text.length + 2, 0);
+  select(view, before + 1, before + 1 + texts[index].length);
+  const run = runProofreadCheck(view as any, { docId: "d" });
+
+  const answer = async () => {
+    release(Response.json({ improved }));
+    await run;
+  };
+
+  return { view, answer };
+}
+
+describe("a slow check", () => {
+  test("follows the passage when text is typed above", async () => {
+    const { view, answer } = checking(["Intro", "aa bad cc dd f1"], 1, "aa good cc dd f1");
+    typeAt(view, "zz ", 1);
+    await answer();
+    expect(underlined(view)).toEqual(["bad"]);
+  });
+
+  test("follows the passage after a whole-document replace", async () => {
+    const { view, answer } = checking(["Intro", "aa bad cc dd f2"], 1, "aa good cc dd f2");
+    const { doc, tr } = view.state;
+    view.dispatch(tr.replaceWith(0, doc.content.size, [paragraph("Nuevo"), ...doc.content.content]));
+    await answer();
+    expect(underlined(view)).toEqual(["bad"]);
+  });
+
+  test("drops results when the passage changed", async () => {
+    const { view, answer } = checking(["aa bad cc dd f3"], 0, "aa good cc dd f3");
+    typeAt(view, "x", 5);
+    await answer();
+    expect(underlined(view)).toEqual([]);
+    expect(document.body.textContent).toContain(CHANGED_MESSAGE);
+  });
+
+  test("picks the passage nearest the selection", async () => {
+    const twice = ["aa bad cc dd f4", "aa bad cc dd f4"];
+    const { view, answer } = checking(twice, 1, "aa good cc dd f4");
+    typeAt(view, "zz ", 1);
+    await answer();
+    expect(underlined(view)).toEqual(["bad"]);
+    const [deco] = proofreadPluginKey.getState(view.state)!.find();
+    expect(deco.from).toBeGreaterThan(view.state.doc.firstChild!.nodeSize);
+  });
+});
+
 describe("accepting a suggestion", () => {
   test("follows text typed above an open chip", async () => {
     const editor = await checked("aa bad cc dd e1", "aa good cc dd e1");

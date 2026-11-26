@@ -27,6 +27,7 @@ import { publishStatus, shortMessage } from "./status";
 
 const STATUS_ID = "ai-proofreader";
 const ERROR_TTL_MS = 8000;
+const CHANGED_MESSAGE = "The text changed while checking. Run it again.";
 
 export const proofreadPluginKey = new PluginKey<DecorationSet>("ai-proofread");
 
@@ -97,6 +98,35 @@ function offsetToPos(segs: Seg[], offset: number): number | null {
     }
   }
   return null;
+}
+
+/**
+ * Find the checked passage in the document as it is now and return its segments,
+ * or null when it no longer exists. Typing above it only moves it; when the same
+ * text appears twice, the copy nearest `hint` (where it was selected) wins.
+ */
+function locatePassage(doc: PMNode, text: string, hint: number): Seg[] | null {
+  const full = selectionToText(doc, 0, doc.content.size);
+  let best: { start: number; distance: number } | null = null;
+  for (let at = full.text.indexOf(text); at >= 0; at = full.text.indexOf(text, at + 1)) {
+    const pos = offsetToPos(full.segs, at);
+    if (pos === null) continue;
+    const distance = Math.abs(pos - hint);
+    if (!best || distance < best.distance) best = { start: at, distance };
+  }
+  if (!best) {
+    return null;
+  }
+
+  // Crop the document's segments to the passage, with offsets relative to it.
+  const { start } = best;
+  const end = start + text.length;
+  return full.segs.flatMap((s) => {
+    const from = Math.max(s.textStart, start);
+    const to = Math.min(s.textStart + s.len, end);
+    if (to <= from) return [];
+    return [{ textStart: from - start, pmFrom: s.pmFrom + (from - s.textStart), len: to - from }];
+  });
 }
 
 type Range = { from: number; to: number };
@@ -531,13 +561,13 @@ async function getImproved(opts: ProofreadPluginOptions, selText: string): Promi
 /** Read the current selection (or flash a hint and return null). */
 function currentSelection(
   view: EditorView,
-): { from: number; to: number; text: string; segs: Seg[] } | null {
+): { from: number; to: number; text: string } | null {
   const s = view.state.selection;
   if (s.empty || s.to - s.from < MIN_CHARS) {
     flash(view, "Select a sentence or two first");
     return null;
   }
-  const { text, segs } = selectionToText(view.state.doc, s.from, s.to);
+  const { text } = selectionToText(view.state.doc, s.from, s.to);
   if (!text.trim()) return null;
   if (text.length > MAX_CHARS) {
     flash(
@@ -547,7 +577,7 @@ function currentSelection(
     );
     return null;
   }
-  return { from: s.from, to: s.to, text, segs };
+  return { from: s.from, to: s.to, text };
 }
 
 /**
@@ -582,9 +612,16 @@ export async function runProofreadCheck(view: EditorView, opts: ProofreadPluginO
 
   try {
     const improved = await getImproved(opts, sel.text);
-    const changes = diffToChanges(sel.text, improved);
-    const decos = changesToDecorations(view.state.doc, sel.segs, changes, lang);
     publishStatus({ id: STATUS_ID, text: null }); // a good run clears an earlier error
+    // The document may have changed while the model worked.
+    const segs = locatePassage(view.state.doc, sel.text, sel.from);
+    if (!segs) {
+      view.dispatch(view.state.tr.setMeta(proofreadPluginKey, DecorationSet.empty));
+      flash(view, CHANGED_MESSAGE);
+      return;
+    }
+    const changes = diffToChanges(sel.text, improved);
+    const decos = changesToDecorations(view.state.doc, segs, changes, lang);
     view.dispatch(view.state.tr.setMeta(proofreadPluginKey, decos)); // replaces the pulse
     if (changes.length === 0) {
       statsSender?.track("clean", lang);
