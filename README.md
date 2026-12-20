@@ -56,7 +56,7 @@ Uses only generic extension seams — core names no extension:
 | Var | Default | Meaning |
 |-----|---------|---------|
 | `OLLAMA_URL` | `http://localhost:11434` | Ollama base URL |
-| `OLLAMA_PROOFREAD_MODEL` | `gemma3:12b` | model tag for every mode |
+| `OLLAMA_PROOFREAD_MODEL` | `gemma4:12b` | model tag for every mode |
 | `OLLAMA_IMPROVE_MODEL` | same as above | overrides the model for Improve |
 | `OLLAMA_KEEP_ALIVE` | `30m` | how long Ollama keeps the model resident |
 | `OLLAMA_TIMEOUT_MS` | `120000` | give up on a request after this long (Ollama queues with no timeout) |
@@ -66,9 +66,11 @@ Uses only generic extension seams — core names no extension:
 Quotes: the route restores straight quotes when the original had none. Gemma
 rewrites `It's` as `It’s`, which the client diff would underline as a fix.
 
-`gemma3:12b` is the default: best Spanish faithfulness (fixes real errors +
-tightens phrasing without drifting), ~5–6s/paragraph warm on an M4. `qwen2.5:7b`
-is faster but paraphrases more. Language is auto-detected per request.
+`gemma4:12b` is the default (requests send `think: false`; with thinking on it
+takes minutes per paragraph): fixes real errors and tightens phrasing, ~1–3.5s
+per paragraph warm on an M4 (4 Spanish samples, 2026-12-20; `gemma3:12b` took
+4–6s with similar fidelity). `qwen2.5:7b` is faster but paraphrases more.
+Language is auto-detected per request.
 
 ### Efficiency
 
