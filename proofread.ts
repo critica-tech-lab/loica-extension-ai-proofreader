@@ -15,7 +15,7 @@
  * Returns: { improved: string, model: string, mode: string }
  *
  * Config: OLLAMA_URL (default http://localhost:11434),
- *         OLLAMA_PROOFREAD_MODEL (default gemma3:12b),
+ *         OLLAMA_PROOFREAD_MODEL (default gemma4:12b),
  *         OLLAMA_IMPROVE_MODEL (default: OLLAMA_PROOFREAD_MODEL).
  */
 import type { ActionFunctionArgs } from "react-router";
@@ -204,6 +204,9 @@ async function proofread(
       body: JSON.stringify({
         model,
         stream: false,
+        // gemma4 reasons by default: a paragraph then takes minutes. Models
+        // without a thinking mode ignore this.
+        think: false,
         // Keep the model resident between checks so an on-demand check after a
         // pause doesn't pay a cold reload — the biggest per-request latency win.
         keep_alive: process.env.OLLAMA_KEEP_ALIVE || "30m",
