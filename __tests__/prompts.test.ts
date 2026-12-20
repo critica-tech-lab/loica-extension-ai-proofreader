@@ -49,9 +49,9 @@ describe("promptFor", () => {
 });
 
 describe("modelFor", () => {
-  test("defaults to gemma3:12b in both modes", () => {
-    expect(modelFor("fix", {})).toBe("gemma3:12b");
-    expect(modelFor("improve", {})).toBe("gemma3:12b");
+  test("defaults to gemma4:12b in both modes", () => {
+    expect(modelFor("fix", {})).toBe("gemma4:12b");
+    expect(modelFor("improve", {})).toBe("gemma4:12b");
   });
 
   test("OLLAMA_PROOFREAD_MODEL applies to both modes", () => {

@@ -18,7 +18,7 @@ interface Prompt {
   shots: Array<[string, string]>;
 }
 
-const DEFAULT_MODEL = "gemma3:12b";
+const DEFAULT_MODEL = "gemma4:12b";
 
 // Grammar only: LanguageTool already underlines typos and missing accents as
 // you type, so this pass would only duplicate it.
